@@ -9,13 +9,14 @@ import { test } from "node:test";
 import { EventEmitter } from "node:events";
 import Module from "node:module";
 import { formatOsc7501, wrapRunTuiWithOsc7501 } from "../cli-mirror/osc7501-tui-wrapper.mjs";
+import { installOpenTuiMemoryGuard } from "../cli-mirror/opentui-memory-guard.mjs";
 import { assembleCliRelease } from "../package-cli-release.mjs";
 import { verifyInstalledTui } from "../verify-installed-tui.mjs";
 
 const exec = promisify(execFile);
 const npmCommand = process.platform === "win32" ? "npm.cmd" : "npm";
 
-async function fixture(t, { upstreamNativeOsc7501 = false } = {}) {
+async function fixture(t, { upstreamNativeOsc7501 = false, stageOpenTuiCore = false } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), "zcode-cli-release-")));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const source = join(directory, "upstream");
@@ -86,6 +87,53 @@ export async function runTui(options) {
         join(outputDirectory, "agent/node_modules/@napi-rs/keyring/package.json"),
         '{"name":"@napi-rs/keyring","version":"2.1.2"}\n',
       );
+      if (stageOpenTuiCore) {
+        await mkdir(join(outputDirectory, "agent/node_modules/@mbears/opentui-core"), {
+          recursive: true,
+        });
+        await writeFile(
+          join(outputDirectory, "agent/node_modules/@mbears/opentui-core/package.json"),
+          `${JSON.stringify(
+            {
+              name: "@mbears/opentui-core",
+              version: "0.2.15",
+              type: "module",
+              main: "./index.js",
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        await writeFile(
+          join(outputDirectory, "agent/node_modules/@mbears/opentui-core/index.js"),
+          `let nextPtr = 1;
+export const stats = { created: 0, destroyed: 0 };
+const fakeLib = { destroySyntaxStyle() { stats.destroyed += 1; } };
+export class SyntaxStyle {
+  constructor(ptr) {
+    this.lib = fakeLib;
+    this.stylePtr = ptr;
+    this._destroyed = false;
+  }
+  static create() {
+    stats.created += 1;
+    return new SyntaxStyle(nextPtr++);
+  }
+  static fromTheme(theme) {
+    const style = SyntaxStyle.create();
+    style.theme = theme;
+    return style;
+  }
+  registerStyle() {}
+  destroy() {
+    if (this._destroyed) return;
+    this._destroyed = true;
+    this.lib.destroySyntaxStyle(this.stylePtr);
+  }
+}
+`,
+        );
+      }
     },
   });
   return { directory, output };
@@ -419,3 +467,204 @@ process.stdout.write(status);
     assert.equal(allowed.stdout, "loaded");
   },
 );
+
+test("OpenTUI memory guard caches SyntaxStyle.fromTheme, evicts on destroy/mutation, and respects opt-out", () => {
+  let created = 0;
+  let destroyed = 0;
+  const fakeLib = {
+    destroySyntaxStyle() {
+      destroyed += 1;
+    },
+  };
+  class FakeSyntaxStyle {
+    constructor(ptr) {
+      this.lib = fakeLib;
+      this.stylePtr = ptr;
+      this._destroyed = false;
+      this.rules = [];
+    }
+    static create() {
+      created += 1;
+      return new FakeSyntaxStyle(created);
+    }
+    static fromTheme(theme) {
+      const style = FakeSyntaxStyle.create();
+      for (const rule of theme) style.registerStyle(rule.scope.join(","), rule.style);
+      return style;
+    }
+    registerStyle(name, def) {
+      this.rules.push([name, def]);
+    }
+    destroy() {
+      if (this._destroyed) return;
+      this._destroyed = true;
+      this.lib.destroySyntaxStyle(this.stylePtr);
+    }
+  }
+
+  // Disabled via env leaves class untouched
+  const disabledResult = installOpenTuiMemoryGuard(
+    { SyntaxStyle: FakeSyntaxStyle },
+    { env: { ZCODE_OPENTUI_MEMORY_GUARD: "0" } },
+  );
+  assert.equal(disabledResult.installed, false);
+  const uncachedA = FakeSyntaxStyle.fromTheme([{ scope: ["default"], style: { foreground: "#fff" } }]);
+  const uncachedB = FakeSyntaxStyle.fromTheme([{ scope: ["default"], style: { foreground: "#fff" } }]);
+  assert.notEqual(uncachedA, uncachedB);
+  assert.equal(created, 2);
+
+  // Enabled installs idempotently and caches identical theme rules
+  const firstInstall = installOpenTuiMemoryGuard({ SyntaxStyle: FakeSyntaxStyle }, { env: {} });
+  assert.equal(firstInstall.installed, true);
+  assert.equal(firstInstall.syntaxStyle, true);
+  const secondInstall = installOpenTuiMemoryGuard({ SyntaxStyle: FakeSyntaxStyle }, { env: {} });
+  assert.equal(secondInstall.installed, false);
+
+  const darkRulesA = [
+    { scope: ["default"], style: { foreground: "#e5e7eb" } },
+    { scope: ["keyword"], style: { foreground: "#60a5fa", bold: true } },
+  ];
+  const darkRulesB = [
+    { scope: ["default"], style: { foreground: "#e5e7eb" } },
+    { scope: ["keyword"], style: { bold: true, foreground: "#60a5fa" } },
+  ];
+  const lightRules = [{ scope: ["default"], style: { foreground: "#111827" } }];
+
+  const s1 = FakeSyntaxStyle.fromTheme(darkRulesA);
+  const s2 = FakeSyntaxStyle.fromTheme(darkRulesB);
+  const s3 = FakeSyntaxStyle.fromTheme(lightRules);
+  assert.equal(s1, s2);
+  assert.notEqual(s1, s3);
+  assert.equal(created, 4);
+
+  // Explicit destroy evicts cached style so next call creates a fresh native instance
+  s1.destroy();
+  assert.equal(destroyed, 1);
+  const s4 = FakeSyntaxStyle.fromTheme(darkRulesA);
+  assert.notEqual(s4, s1);
+  assert.equal(s4._destroyed, false);
+  assert.equal(created, 5);
+
+  // External registerStyle mutation evicts cached style to prevent cross-caller pollution
+  s4.registerStyle("custom", { fg: "#ff0000" });
+  const s5 = FakeSyntaxStyle.fromTheme(darkRulesA);
+  assert.notEqual(s5, s4);
+  assert.equal(created, 6);
+});
+
+test("OpenTUI memory guard coalesces in-flight CodeRenderable highlights and caches TreeSitterClient.highlightOnce", async () => {
+  const seenSnapshots = [];
+  let releaseFirst;
+  class FakeCodeRenderable {
+    constructor() {
+      this._content = "";
+      this.isDestroyed = false;
+    }
+    async startHighlight() {
+      const snapshot = this._content;
+      seenSnapshots.push(snapshot);
+      if (seenSnapshots.length === 1) {
+        await new Promise((resolve) => {
+          releaseFirst = resolve;
+        });
+      }
+    }
+  }
+
+  let workerCalls = 0;
+  let releaseWorker;
+  class FakeTreeSitterClient {
+    async highlightOnce(content, filetype) {
+      workerCalls += 1;
+      if (workerCalls === 1) {
+        await new Promise((resolve) => {
+          releaseWorker = resolve;
+        });
+      }
+      return { highlights: [[0, content.length, filetype]] };
+    }
+    clearCache() {}
+    destroy() {}
+  }
+
+  const installed = installOpenTuiMemoryGuard(
+    {
+      CodeRenderable: FakeCodeRenderable,
+      TreeSitterClient: FakeTreeSitterClient,
+    },
+    { env: {} },
+  );
+  assert.equal(installed.codeRenderable, true);
+  assert.equal(installed.treeSitterClient, true);
+
+  // Streaming burst on CodeRenderable should only run initial + final latest snapshot
+  const code = new FakeCodeRenderable();
+  code._content = "chunk-1";
+  const p1 = code.startHighlight();
+  for (let i = 2; i <= 20; i += 1) {
+    code._content = `chunk-${i}`;
+    const pn = code.startHighlight();
+    assert.equal(pn, p1);
+  }
+  releaseFirst();
+  await p1;
+  assert.deepEqual(seenSnapshots, ["chunk-1", "chunk-20"]);
+
+  // Concurrent identical TreeSitterClient.highlightOnce calls deduplicate and cache results
+  const client = new FakeTreeSitterClient();
+  const [h1, h2] = await Promise.all([
+    client.highlightOnce("const x = 1;", "typescript"),
+    (() => {
+      const second = client.highlightOnce("const x = 1;", "typescript");
+      releaseWorker();
+      return second;
+    })(),
+  ]);
+  assert.equal(workerCalls, 1);
+  assert.deepEqual(h1.highlights, [[0, 12, "typescript"]]);
+  assert.deepEqual(h2.highlights, [[0, 12, "typescript"]]);
+  // Returned arrays are isolated clones
+  h1.highlights.push([0, 1, "mutated"]);
+  const h3 = await client.highlightOnce("const x = 1;", "typescript");
+  assert.equal(workerCalls, 1);
+  assert.deepEqual(h3.highlights, [[0, 12, "typescript"]]);
+
+  // clearCache invalidates cached highlight entries
+  client.clearCache();
+  await client.highlightOnce("const x = 1;", "typescript");
+  assert.equal(workerCalls, 2);
+});
+
+test("packager installs OpenTUI memory guard alongside OSC 7501 and independently when upstream supports OSC 7501", async (t) => {
+  // Case 1: Both OSC 7501 and OpenTUI memory guard active
+  const both = await fixture(t, { stageOpenTuiCore: true, upstreamNativeOsc7501: false });
+  await stat(join(both.output, "agent/node_modules/@zcode/tui/dist/opentui-memory-guard.mjs"));
+  await stat(join(both.output, "agent/node_modules/@zcode/tui/dist/osc7501-tui-wrapper.mjs"));
+  const tuiBoth = await import(
+    pathToFileURL(join(both.output, "agent/node_modules/@zcode/tui/dist/index.js")).href
+  );
+  const coreBoth = await import(
+    pathToFileURL(join(both.output, "agent/node_modules/@mbears/opentui-core/index.js")).href
+  );
+  const styleA = coreBoth.SyntaxStyle.fromTheme([{ scope: ["default"], style: { foreground: "#fff" } }]);
+  const styleB = coreBoth.SyntaxStyle.fromTheme([{ scope: ["default"], style: { foreground: "#fff" } }]);
+  assert.equal(styleA, styleB);
+  assert.equal(coreBoth.stats.created, 1);
+  assert.equal(tuiBoth.EXTRA_EXPORT, "kept");
+
+  // Case 2: Upstream natively supports OSC 7501 -> OSC 7501 skipped, memory guard still active
+  const guardOnly = await fixture(t, { stageOpenTuiCore: true, upstreamNativeOsc7501: true });
+  await stat(join(guardOnly.output, "agent/node_modules/@zcode/tui/dist/opentui-memory-guard.mjs"));
+  await stat(join(guardOnly.output, "agent/node_modules/@zcode/tui/dist/index.upstream.js"));
+  await missing(join(guardOnly.output, "agent/node_modules/@zcode/tui/dist/osc7501-tui-wrapper.mjs"));
+  await import(
+    pathToFileURL(join(guardOnly.output, "agent/node_modules/@zcode/tui/dist/index.js")).href
+  );
+  const coreOnly = await import(
+    pathToFileURL(join(guardOnly.output, "agent/node_modules/@mbears/opentui-core/index.js")).href
+  );
+  const styleC = coreOnly.SyntaxStyle.fromTheme([{ scope: ["default"], style: { foreground: "#000" } }]);
+  const styleD = coreOnly.SyntaxStyle.fromTheme([{ scope: ["default"], style: { foreground: "#000" } }]);
+  assert.equal(styleC, styleD);
+  assert.equal(coreOnly.stats.created, 1);
+});

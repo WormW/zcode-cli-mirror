@@ -8,6 +8,11 @@ const defaultOsc7501WrapperPath = resolve(
   "cli-mirror",
   "osc7501-tui-wrapper.mjs",
 );
+const defaultMemoryGuardPath = resolve(
+  dirname(fileURLToPath(import.meta.url)),
+  "cli-mirror",
+  "opentui-memory-guard.mjs",
+);
 const UPSTREAM_OSC7501_SOURCE_DIRS = [
   "apps/zcode-cli/packages/cli/src",
   "apps/zcode-cli/packages/tui/src",
@@ -206,14 +211,34 @@ function resolveTuiEntryRelativePath(packageJson) {
   return typeof packageJson?.main === "string" ? packageJson.main : "./dist/index.js";
 }
 
-export async function installOsc7501TuiWrapper({
+async function hasStagedOpenTuiCore(outputDirectory) {
+  try {
+    await stat(resolve(outputDirectory, "agent/node_modules/@mbears/opentui-core/package.json"));
+    return true;
+  } catch (error) {
+    if (error?.code === "ENOENT") return false;
+    throw error;
+  }
+}
+
+export async function installTuiShims({
   sourceRoot,
   outputDirectory,
   wrapperSourcePath = defaultOsc7501WrapperPath,
+  memoryGuardSourcePath = defaultMemoryGuardPath,
 }) {
-  if (await upstreamSupportsOsc7501(sourceRoot)) {
-    console.log("Upstream already emits OSC 7501; skipping mirror TUI wrapper.");
-    return { wrapped: false, reason: "upstream-native" };
+  const wrapOsc7501 = !(await upstreamSupportsOsc7501(sourceRoot));
+  if (!wrapOsc7501) {
+    console.log("Upstream already emits OSC 7501; skipping mirror OSC 7501 wrapper.");
+  }
+  const installMemoryGuard = await hasStagedOpenTuiCore(outputDirectory);
+  if (!wrapOsc7501 && !installMemoryGuard) {
+    return {
+      wrapped: false,
+      osc7501: false,
+      memoryGuard: false,
+      reason: "no-shims-needed",
+    };
   }
 
   const tuiPackageDir = resolve(outputDirectory, "agent/node_modules/@zcode/tui");
@@ -234,19 +259,50 @@ export async function installOsc7501TuiWrapper({
   const ext = extMatch[0];
   const upstreamBase = `${entryBase.slice(0, -ext.length)}.upstream${ext}`;
   const upstreamPath = resolve(entryDir, upstreamBase);
-  const wrapperTarget = resolve(entryDir, "osc7501-tui-wrapper.mjs");
 
   await rename(entryPath, upstreamPath);
-  await cp(wrapperSourcePath, wrapperTarget);
-  const shimSource = `// Mirror OSC 7501 shim: wraps @zcode/tui runTui without modifying upstream source.
-export * from "./${upstreamBase}";
-import { runTui as upstreamRunTui } from "./${upstreamBase}";
-import { wrapRunTuiWithOsc7501 } from "./osc7501-tui-wrapper.mjs";
 
-export const runTui = wrapRunTuiWithOsc7501(upstreamRunTui);
-`;
-  await writeFile(entryPath, shimSource);
-  return { wrapped: true, entryPath, upstreamPath, wrapperTarget };
+  const lines = [
+    "// Mirror TUI shim: applies runtime guards and optional OSC 7501 status reporting without modifying upstream source.",
+  ];
+  let memoryGuardTarget;
+  if (installMemoryGuard) {
+    memoryGuardTarget = resolve(entryDir, "opentui-memory-guard.mjs");
+    await cp(memoryGuardSourcePath, memoryGuardTarget);
+    lines.push('import * as openTuiCore from "@mbears/opentui-core";');
+    lines.push('import { installOpenTuiMemoryGuard } from "./opentui-memory-guard.mjs";');
+  }
+  lines.push(`export * from "./${upstreamBase}";`);
+  let wrapperTarget;
+  if (wrapOsc7501) {
+    wrapperTarget = resolve(entryDir, "osc7501-tui-wrapper.mjs");
+    await cp(wrapperSourcePath, wrapperTarget);
+    lines.push(`import { runTui as upstreamRunTui } from "./${upstreamBase}";`);
+    lines.push('import { wrapRunTuiWithOsc7501 } from "./osc7501-tui-wrapper.mjs";');
+  }
+  lines.push("");
+  if (installMemoryGuard) {
+    lines.push("installOpenTuiMemoryGuard(openTuiCore);");
+  }
+  if (wrapOsc7501) {
+    lines.push("export const runTui = wrapRunTuiWithOsc7501(upstreamRunTui);");
+  }
+  lines.push("");
+
+  await writeFile(entryPath, lines.join("\n"));
+  return {
+    wrapped: true,
+    osc7501: wrapOsc7501,
+    memoryGuard: installMemoryGuard,
+    entryPath,
+    upstreamPath,
+    wrapperTarget,
+    memoryGuardTarget,
+  };
+}
+
+export async function installOsc7501TuiWrapper(options) {
+  return installTuiShims(options);
 }
 
 export async function assembleCliRelease({
@@ -278,7 +334,7 @@ export async function assembleCliRelease({
   await chmod(resolve(outputAgent, "zcode.cjs"), 0o755);
 
   await stageRuntime({ sourceRoot, outputDirectory });
-  await installOsc7501TuiWrapper({ sourceRoot, outputDirectory });
+  await installTuiShims({ sourceRoot, outputDirectory });
 
   await writeFile(resolve(outputBin, "zcode.mjs"), cliRunnerSource);
   await writeFile(resolve(outputBin, "zcode"), binForwarderSource);
